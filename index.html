@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Connect TV Screen — Phase 2 WebRTC Cast PoC Receiver</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <!-- Protocol-relative CAF v3 SDK per Google Cast Web Receiver guidelines -->
+  <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body>
+  <main class="stage">
+    <video id="remoteVideo" autoplay playsinline muted></video>
+
+    <section id="hud" class="hud" aria-label="PoC Diagnostic Telemetry">
+      <div class="hud-title">Connect TV Screen — PoC Web Receiver</div>
+      <div class="hud-grid">
+        <span class="label">Receiver State</span><span id="receiverState">Initializing…</span>
+        <span class="label">Sender ID</span><span id="senderId">—</span>
+        <span class="label">ICE Mode</span><span id="iceMode">—</span>
+        <span class="label">ICE State</span><span id="iceState">new</span>
+        <span class="label">Selected Pair</span><span id="selectedPair">—</span>
+        <span class="label">Video Stream</span><span id="mediaStats">—</span>
+        <span class="label">TV Clock</span><span id="tvClock">—</span>
+      </div>
+      <ul id="eventLog" class="event-log"></ul>
+    </section>
+  </main>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
