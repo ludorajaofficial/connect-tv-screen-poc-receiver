@@ -10,12 +10,16 @@ export class WebRtcReceiver {
     this.telemetry = telemetry;
     this.pc = null;
     this.dataChannel = null;
+    this.remoteStream = null;
+    this.attachedTrackIds = new Set();
+    this.playbackMutedFallback = false;
     this.activeSenderId = null;
     this.pendingIceCandidates = [];
     this.statsTimer = null;
     this.lastBytesReceived = 0;
     this.lastStatsTimestampMs = 0;
     this.lastSenderStatsPushMs = 0;
+    this.lastAudioTelemetryMs = 0;
   }
 
   async handleOffer(senderId, sdp, useStun) {
@@ -94,13 +98,41 @@ export class WebRtcReceiver {
     };
 
     this.pc.ontrack = (event) => {
-      const stream = event.streams && event.streams[0];
-      if (!stream) return;
-      this.videoEl.srcObject = stream;
-      this.videoEl.play().catch((err) => {
-        this.telemetry.appendEvent(`Video play error: ${err.message}`);
-      });
-      this.telemetry.appendEvent('Remote video track attached');
+      const track = event && event.track;
+      if (!track) return;
+
+      const incomingStream = event.streams && event.streams[0] ? event.streams[0] : null;
+      let streamChanged = false;
+
+      if (!this.remoteStream) {
+        if (incomingStream) {
+          this.remoteStream = incomingStream;
+        } else {
+          this.remoteStream = new MediaStream();
+          this.remoteStream.addTrack(track);
+        }
+        streamChanged = true;
+      } else if (incomingStream && incomingStream === this.remoteStream) {
+        // Same unified MediaStream already attached; avoid re-setting srcObject.
+      } else if (!this.remoteStream.getTrackById(track.id)) {
+        this.remoteStream.addTrack(track);
+      }
+
+      if (this.videoEl.srcObject !== this.remoteStream) {
+        this.videoEl.srcObject = this.remoteStream;
+        streamChanged = true;
+      }
+
+      const isDuplicate = this.attachedTrackIds.has(track.id);
+      if (!isDuplicate) {
+        this.attachedTrackIds.add(track.id);
+        const trackKinds = this.remoteStream.getTracks().map((t) => t.kind).join('+');
+        this.telemetry.appendEvent(`Remote ${track.kind} track attached (stream=${trackKinds})`);
+      }
+
+      if (streamChanged || !isDuplicate || this.videoEl.paused) {
+        this.startMediaPlayback();
+      }
     };
 
     this.pc.ondatachannel = (event) => {
@@ -156,6 +188,36 @@ export class WebRtcReceiver {
     };
   }
 
+  startMediaPlayback() {
+    if (!this.pc || !this.videoEl.srcObject) return;
+    this.videoEl.volume = 1.0;
+    if (!this.playbackMutedFallback) {
+      this.videoEl.muted = false;
+    }
+    const playPromise = this.videoEl.play();
+    if (!playPromise || typeof playPromise.catch !== 'function') {
+      return;
+    }
+    playPromise.catch((err) => {
+      if (!this.pc) return;
+      if (!this.videoEl.muted) {
+        this.playbackMutedFallback = true;
+        this.telemetry.appendEvent(
+          `Unmuted play failed (${err.name || 'Error'}: ${err.message}); retrying muted`
+        );
+        this.videoEl.muted = true;
+        const fallbackPromise = this.videoEl.play();
+        if (fallbackPromise && typeof fallbackPromise.catch === 'function') {
+          fallbackPromise.catch((mutedErr) => {
+            this.telemetry.appendEvent(`Muted play fallback failed: ${mutedErr.message}`);
+          });
+        }
+      } else {
+        this.telemetry.appendEvent(`Play error: ${err.message}`);
+      }
+    });
+  }
+
   async flushPendingIce() {
     while (this.pendingIceCandidates.length > 0 && this.pc) {
       const candidate = this.pendingIceCandidates.shift();
@@ -174,6 +236,7 @@ export class WebRtcReceiver {
     try {
       const stats = await this.pc.getStats();
       let inboundVideo = null;
+      let inboundAudio = null;
       let activePair = null;
       const localCandidates = new Map();
       const remoteCandidates = new Map();
@@ -182,6 +245,7 @@ export class WebRtcReceiver {
         if (report.type === 'local-candidate') localCandidates.set(report.id, report);
         if (report.type === 'remote-candidate') remoteCandidates.set(report.id, report);
         if (report.type === 'inbound-rtp' && report.kind === 'video') inboundVideo = report;
+        if (report.type === 'inbound-rtp' && report.kind === 'audio') inboundAudio = report;
         if (report.type === 'candidate-pair' && report.nominated && report.state === 'succeeded') {
           activePair = report;
         }
@@ -195,6 +259,25 @@ export class WebRtcReceiver {
         const rDesc = remote ? `${remote.candidateType}:${remote.address || remote.ip || '?'}` : '?';
         pairSummary = `TV(${lDesc}) <-> Phone(${rDesc})`;
         this.telemetry.setSelectedPair(pairSummary);
+      }
+
+      let audioSummary = null;
+      if (inboundAudio) {
+        const audioPkts = inboundAudio.packetsReceived ?? 0;
+        const audioBytes = inboundAudio.bytesReceived ?? 0;
+        const audioLost = typeof inboundAudio.packetsLost === 'number' ? inboundAudio.packetsLost : null;
+        const audioJitterMs = typeof inboundAudio.jitter === 'number'
+          ? Math.round(inboundAudio.jitter * 1000)
+          : null;
+        audioSummary = `Audio RTP: pkts=${audioPkts} bytes=${audioBytes}`;
+        if (audioLost !== null) audioSummary += ` lost=${audioLost}`;
+        if (audioJitterMs !== null) audioSummary += ` jitter=${audioJitterMs}ms`;
+
+        const nowMs = Date.now();
+        if (this.lastAudioTelemetryMs === 0 || nowMs - this.lastAudioTelemetryMs >= 4000) {
+          this.lastAudioTelemetryMs = nowMs;
+          this.telemetry.appendEvent(audioSummary);
+        }
       }
 
       if (inboundVideo) {
@@ -217,9 +300,21 @@ export class WebRtcReceiver {
         const wallNow = Date.now();
         if (wallNow - this.lastSenderStatsPushMs >= RECEIVER_CONFIG.senderStatsIntervalMs) {
           this.lastSenderStatsPushMs = wallNow;
+          const summaryParts = [mediaText];
+          if (audioSummary) summaryParts.push(audioSummary);
+          summaryParts.push(pairSummary);
           this.signaling.send(this.activeSenderId, {
             type: 'RECEIVER_STATS',
-            summary: `${mediaText} | ${pairSummary}`,
+            summary: summaryParts.join(' | '),
+          });
+        }
+      } else if (audioSummary) {
+        const wallNow = Date.now();
+        if (wallNow - this.lastSenderStatsPushMs >= RECEIVER_CONFIG.senderStatsIntervalMs) {
+          this.lastSenderStatsPushMs = wallNow;
+          this.signaling.send(this.activeSenderId, {
+            type: 'RECEIVER_STATS',
+            summary: `${audioSummary} | ${pairSummary}`,
           });
         }
       }
@@ -259,10 +354,30 @@ export class WebRtcReceiver {
       this.pc = null;
       this.telemetry.appendEvent(`WebRTC closed (${reason})`);
     }
-    if (this.videoEl.srcObject) {
-      this.videoEl.srcObject.getTracks().forEach((track) => track.stop());
-      this.videoEl.srcObject = null;
+    const tracksToStop = new Set();
+    if (this.remoteStream && typeof this.remoteStream.getTracks === 'function') {
+      this.remoteStream.getTracks().forEach((track) => tracksToStop.add(track));
     }
+    if (this.videoEl.srcObject && typeof this.videoEl.srcObject.getTracks === 'function') {
+      this.videoEl.srcObject.getTracks().forEach((track) => tracksToStop.add(track));
+    }
+    tracksToStop.forEach((track) => {
+      try {
+        track.stop();
+      } catch (_err) {
+        // Ignore track stop errors during teardown.
+      }
+    });
+    try {
+      this.videoEl.pause();
+    } catch (_err) {
+      // Ignore pause errors during teardown.
+    }
+    this.videoEl.srcObject = null;
+    this.remoteStream = null;
+    this.attachedTrackIds.clear();
+    this.playbackMutedFallback = false;
+    this.lastAudioTelemetryMs = 0;
     this.activeSenderId = null;
     this.telemetry.resetSession();
     this.telemetry.setStatus('Cast Receiver Ready');
