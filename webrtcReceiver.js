@@ -9,6 +9,7 @@ export class WebRtcReceiver {
     this.signaling = signaling;
     this.telemetry = telemetry;
     this.pc = null;
+    this.dataChannel = null;
     this.activeSenderId = null;
     this.pendingIceCandidates = [];
     this.statsTimer = null;
@@ -101,6 +102,58 @@ export class WebRtcReceiver {
       });
       this.telemetry.appendEvent('Remote video track attached');
     };
+
+    this.pc.ondatachannel = (event) => {
+      const channel = event && event.channel;
+      if (!channel) return;
+      if (this.dataChannel && this.dataChannel !== channel) {
+        this.cleanupDataChannel(this.dataChannel);
+      }
+      this.dataChannel = channel;
+      this.telemetry.appendEvent(`DataChannel received: ${channel.label || 'unnamed'} (${channel.readyState})`);
+
+      let openLogged = false;
+      const logOpenOnce = () => {
+        if (!openLogged && this.dataChannel === channel) {
+          openLogged = true;
+          this.telemetry.appendEvent(`DataChannel opened: ${channel.label || 'unnamed'}`);
+        }
+      };
+
+      channel.onopen = () => {
+        logOpenOnce();
+      };
+
+      channel.onclose = () => {
+        if (this.dataChannel !== channel) return;
+        this.telemetry.appendEvent(`DataChannel closed: ${channel.label || 'unnamed'}`);
+        this.dataChannel = null;
+      };
+
+      channel.onmessage = (msgEvent) => {
+        if (this.dataChannel !== channel) return;
+        const payload = msgEvent ? msgEvent.data : null;
+        if (typeof payload !== 'string' || !payload.startsWith('POC_WEBRTC_DIAG_PING:')) {
+          return;
+        }
+        this.telemetry.appendEvent(`DC PING received: ${payload}`);
+        if (channel.readyState !== 'open') {
+          this.telemetry.appendEvent(`DC ECHO skipped (state=${channel.readyState})`);
+          return;
+        }
+        const echoPayload = `POC_WEBRTC_DIAG_ECHO:${payload}`;
+        try {
+          channel.send(echoPayload);
+          this.telemetry.appendEvent(`DC ECHO sent: ${echoPayload}`);
+        } catch (error) {
+          this.telemetry.appendEvent(`DC ECHO send failed: ${error.message}`);
+        }
+      };
+
+      if (channel.readyState === 'open') {
+        logOpenOnce();
+      }
+    };
   }
 
   async flushPendingIce() {
@@ -175,16 +228,33 @@ export class WebRtcReceiver {
     }
   }
 
+  cleanupDataChannel(channel) {
+    if (!channel) return;
+    channel.onopen = null;
+    channel.onmessage = null;
+    channel.onclose = null;
+    try {
+      if (channel.readyState !== 'closed') {
+        channel.close();
+      }
+    } catch (_err) {
+      // Ignore close errors on already-closing/closed channels.
+    }
+  }
+
   stop(reason = 'Stopped') {
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
     }
     this.pendingIceCandidates = [];
+    this.cleanupDataChannel(this.dataChannel);
+    this.dataChannel = null;
     if (this.pc) {
       this.pc.onicecandidate = null;
       this.pc.oniceconnectionstatechange = null;
       this.pc.ontrack = null;
+      this.pc.ondatachannel = null;
       this.pc.close();
       this.pc = null;
       this.telemetry.appendEvent(`WebRTC closed (${reason})`);
